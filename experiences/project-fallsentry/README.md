@@ -16,6 +16,7 @@ flowchart LR
     Speaker[语音节点] <-->|BLE 双向音频| Gateway
     Light[灯光节点] <-->|BLE 灯效指令与应答| Gateway
     Gateway <-->|局域网 Wi-Fi 与 TCP| Hub[电脑上的 Hub]
+    Gateway -->|HTTPS 上传诊断数据| Memfault[Memfault 云平台]
 ```
 
 | 模块 | 硬件与职责 |
@@ -25,6 +26,7 @@ flowchart LR
 | **Light 节点** | XIAO nRF52840 Sense 接收 BLE 灯效指令，驱动 WS2812B 灯带并向网关返回应答。 |
 | **Gateway 网关** | nRF7002 DK 上的 nRF5340 运行 Zephyr 应用并作为 BLE Central 连接各节点，nRF7002 提供 Wi-Fi。网关经局域网 TCP 把节点数据转发给 Hub，也把 Hub 的指令送往对应节点。 |
 | **Hub 上位机** | 在本地电脑上处理目标轨迹和点云，判断姿态并管理问询和告警流程。Hub 也负责处理语音输入、生成播放内容以及选择灯效。 |
+| **Memfault** | 接收网关通过 HTTPS 上传的设备诊断数据，用于查看网关的运行状态、重启和崩溃记录。 |
 
 ## 3. 一次跌倒问询的数据流
 
