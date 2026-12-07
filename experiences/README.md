@@ -6,6 +6,7 @@
 
 | 类型 | 时间 | 经历与独立笔记 | 当前资料基础 |
 | --- | --- | --- | --- |
+| 项目 | 2026.09—2026.12 | [FallSentry 无摄像头跌倒监测系统](project-fallsentry/README.md) | 项目网站、团队源码及 Speaker 节点验证记录。 |
 | 实习 | 2026.06—2026.08 | [无锡融卡：STM32H563 智能卡读卡器](internship-smartcard-reader/README.md) | 简历、本人整理的整机与 Flash 设计说明、已有背景笔记。 |
 | 项目 | 2026.01—2026.04 | [FreeRTOS 语音交互桌面机器狗](project-voice-robot-dog/README.md) | 简历；具体代码、原理图和实测记录待补充。 |
 | 项目 | 2025.09—2025.12 | [ATmega328PB 室内空气质量监测系统](project-air-quality-monitor/README.md) | 简历；协议字段、Bootloader 和实测记录待补充。 |
