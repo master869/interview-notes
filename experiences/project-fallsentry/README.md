@@ -144,3 +144,27 @@ flowchart TD
 与小狗项目的 FreeRTOS 启动方式对照，FreeRTOS 应用通常在 `main()` 中创建任务，再启动调度器。Zephyr 先启动内核，再由主线程执行 `main()`。这个网关把启动检查和周期性看门狗逻辑放在主线程里，业务线程在主线程阻塞期间照常调度。
 
 源码阅读顺序为网关的 `firmware/gateway/src/main.c`、`services.c`、`ble_receiver.c` 和 `transport.c`。Flash 布局见 `firmware/gateway/app.overlay`，网络核镜像的构建配置见 `firmware/gateway/sysbuild-g2.conf`。
+
+### 两个 Zephyr 调度器如何协作
+
+应用核和网络核各自运行一份 Zephyr，每个核都有自己的内核状态、就绪队列和线程栈。应用核的 `main` 优先级为 `0`，网络核的 `HCI ipc TX` 为 `-9`，这两个数字分别在各自的调度器中使用。应用核的 `main()` 调用 `k_sleep()` 后，应用核会选别的就绪线程，网络核可以同时继续处理 BLE。
+
+1. **启动网络核。** 应用核进入网关 `main()` 后启动服务，调用 `bt_enable(NULL)`。HCI 驱动解除网络核的 `Force-OFF`，网络核从自己的内部 Flash 启动，初始化自己的 Zephyr，再运行 SDK 的 `hci_ipc` 的 `main()`。
+2. **等 IPC 就绪。** 网络核初始化 BLE Controller 并注册 IPC endpoint。应用核的 HCI 驱动在 `k_sem_take()` 等待 endpoint 绑定，绑定回调释放信号量后，应用核继续初始化。
+3. **收发 BLE 数据。** 例如发起扫描时，应用核的 BLE Host 通过共享 RAM 把 HCI 命令交给网络核，用硬件 mailbox 提醒对端。网络核的 Controller 执行扫描并把结果送回应用核，接收方由自己的调度器安排后续处理。
+
+[网关启动蓝牙](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L1333) · [SDK 释放网络核](https://github.com/nrfconnect/sdk-zephyr/blob/ncs-v3.4.0/drivers/bluetooth/hci/nrf53_support.c#L29) · [应用核等待绑定](https://github.com/nrfconnect/sdk-zephyr/blob/ncs-v3.4.0/drivers/bluetooth/hci/ipc.c#L320) · [网络核入口](https://github.com/nrfconnect/sdk-zephyr/blob/ncs-v3.4.0/samples/bluetooth/hci_ipc/src/main.c#L373)
+
+### 一次构建如何生成并烧录三份镜像
+
+| 镜像 | 代码来源 | 完整烧录时的目标 |
+| --- | --- | --- |
+| MCUboot，Hub 中叫 `boot.hex` | SDK 的 MCUboot，负责启动、验签和镜像交换 | 应用核内部 Flash，起点 `0x00000000` |
+| 网关应用 `zephyr.signed.hex` | 项目的 `main.c` 和业务线程，加上应用核的 Zephyr、BLE Host、TCP/IP 和 Wi-Fi 驱动 | 应用核内部 Flash 的 `slot0`，当前 `app.overlay` 起点 `0x00010000` |
+| `hci_ipc`，Hub 中叫 `radio.hex` | SDK 的网络核应用，包含自己的 `main()`、Zephyr、IPC 和 BLE Controller | 网络核内部 Flash，起点 `0x01000000` |
+
+1. **Sysbuild 决定编译什么。** 网关的 `CMakeLists.txt` 把项目源码加入应用核目标。`sysbuild-g2.conf` 中的 `SB_CONFIG_NETCORE_HCI_IPC=y` 告诉 Sysbuild 用 `nrf7002dk/nrf5340/cpunet` 单独编译 SDK 的 `hci_ipc`。构建目录的 `domains.yaml` 会列出网关应用、MCUboot 和 `hci_ipc` 三个构建目标。 [网关编译目标](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/CMakeLists.txt) · [网络核构建配置](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/sysbuild-g2.conf) · [SDK 添加网络核目标](https://github.com/nrfconnect/sdk-nrf/blob/v3.4.0/sysbuild/netcore.cmake#L8)
+2. **链接器决定程序放在哪些地址。** `app.overlay` 中的 `reg = <0x10000 0xe0000>` 定义了应用核 `slot0` 相对 Flash 起点的偏移和分区大小。板级设备树用 `zephyr,code-partition = &slot0_partition` 选中这个分区，生成的 `linker.cmd` 用它的起点作为 Flash 的 `ORIGIN`，再为向量表、`.text` 和其他段分配地址。网络核单独链接，使用自己的 Flash 起点 `0x01000000`。 [应用分区](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/app.overlay#L12) · [板级设备树的代码分区](https://github.com/nrfconnect/sdk-zephyr/blob/ncs-v3.4.0/boards/nordic/nrf7002dk/nrf7002dk_nrf5340_cpuapp.dts#L16) · [Zephyr 链接脚本](https://github.com/nrfconnect/sdk-zephyr/blob/ncs-v3.4.0/include/zephyr/arch/arm/cortex_m/scripts/linker.ld#L76)
+3. **烧录工具按目标核和 HEX 地址写入。** Hub 做完整烧录时用 `nrfutil device program --core network` 写 `radio.hex`，用 `--core application` 写 `boot.hex` 和 `zephyr.signed.hex`。HEX 文件包含地址记录，烧录器据此把各段字节写到对应位置。 [Hub 完整烧录代码](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/software/hub/s2i_hub/workshop.py#L772)
+
+**旧构建实测。** 本机保留的旧构建中，MCUboot、应用签名镜像和 `hci_ipc` 的 HEX 首个数据地址分别是 `0x00000000`、`0x00020000` 和 `0x01000000`。旧版应用从 `0x00020000` 开始为镜像头预留 `0x200` 字节，应用向量表从 `0x00020200` 开始。当前 overlay 把 `slot0` 起点移到 `0x00010000`，沿用相同镜像头配置重新构建时，向量表会落到 `0x00010200`。MCUboot 启动应用时根据镜像头长度找到向量表，再读取初始栈指针和复位入口。 [Zephyr 的镜像头预留配置](https://github.com/nrfconnect/sdk-zephyr/blob/ncs-v3.4.0/Kconfig.zephyr#L161)
