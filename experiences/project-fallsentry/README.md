@@ -72,3 +72,75 @@ HTTP 定义请求和响应的语义。HTTPS 在 TLS 保护下传输 HTTP 数据�
 | [`src/main.c`](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/main.c) | 启动后的镜像确认 |
 
 参考 [项目 OTA 发布记录](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/README.md#ota-releases-with-version-information)、[崩溃转储记录](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/README.md#coredumps) 和 [修复提交 `f9f9aae`](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/f9f9aaed57f4f44b0517bf81d76f16517e3d2bf9)。
+
+## 5. 网关固件启动、硬件分工与 Zephyr 调度
+
+### 上电后如何进入网关 `main()`
+
+网关以 `nrf7002dk/nrf5340/cpuapp` 为应用构建目标。Hub 的完整构建使用 `g2.conf` 和 `ble.conf`，并由 sysbuild 构建应用核镜像、MCUboot 和网络核的 `hci_ipc` 镜像。
+
+```mermaid
+flowchart TD
+    Power["上电或复位"] --> Boot["应用核运行 MCUboot"]
+    Boot --> Swap{"有待处理的镜像交换？"}
+    Swap -->|有| Handle["处理待安装镜像或回滚"]
+    Swap -->|无| Check["校验主槽镜像"]
+    Handle --> Check
+    Check -->|通过| Reset["跳到应用的复位入口"]
+    Check -->|无有效镜像| Recovery["进入串口恢复"]
+    Reset --> Prep["准备 C 运行环境和中断向量表"]
+    Prep --> Kernel["初始化 Zephyr 内核，切到主线程"]
+    Kernel --> Init["主线程完成剩余的系统初始化"]
+    Init --> Main["主线程调用网关 main()"]
+```
+
+MCUboot 在应用核上选镜像、处理交换、验证签名，再用应用向量表中的初始栈指针和复位入口交接执行。应用从 `z_arm_reset` 进入 `z_prep_c()`，设置中断向量表、清零 `.bss`、初始化 `.data`。随后 `z_cstart()` 准备调度器、主线程和 idle 线程，切到主线程执行 `bg_thread_main()`。这个线程完成 `POST_KERNEL` 和 `APPLICATION` 等初始化，再调用项目的 `main()`。
+
+### nRF5340 双核和 nRF7002 怎么分工
+
+```mermaid
+flowchart TD
+    Radar["雷达节点 XIAO"] -->|BLE 空口| Net
+    subgraph NRF5340 ["nRF5340 双核 SoC"]
+        Net["网络核：BLE Controller"] -->|HCI over IPC| App["应用核：GATT、网关业务、TCP/IP"]
+    end
+    App -->|QSPI| WiFi["nRF7002：Wi-Fi MAC 和 PHY"]
+    App -->|SPI| Flash["MX25R64：OTA 备用槽和交换区"]
+    WiFi -->|经 Wi-Fi 路由器| Hub["电脑端 Hub"]
+```
+
+| 部件 | 在项目中的职责 |
+| --- | --- |
+| **nRF5340 应用核 `cpuapp`** | 运行网关 `main()`、5 个业务线程、BLE Host 和 GATT、Wi-Fi 驱动、Zephyr TCP/IP 和 TLS。处理 BLE 帧、向 Hub 转发数据，也把 Hub 的指令送向各节点。 |
+| **nRF5340 网络核 `cpunet`** | 运行单独的 `hci_ipc` 镜像，负责 BLE Controller、链路层时序和无线收发。应用核与网络核通过共享内存传递 HCI 命令、事件和数据，并用硬件 mailbox 通知对方。 |
+| **nRF7002 Wi-Fi 芯片** | 负责 802.11 MAC 和 PHY，通过 QSPI 与应用核交换命令和数据。芯片使用 ROM 固件，主控驱动在 Wi-Fi 芯片上电时把随应用镜像编译的补丁加载到芯片的补丁内存。 |
+
+应用核的内部 Flash 保存 MCUboot 和正在运行的主槽 `slot0`，也存放设置和崩溃转储。外部 **MX25R64** 是独立的 8 MiB SPI NOR，项目在其中划出 `slot1` 和交换区。云端 OTA 写入的是应用核镜像。若新镜像带了新版 Wi-Fi 驱动补丁，应用初始化 Wi-Fi 时会加载它。BLE 网络核的镜像在这条 OTA 流程里继续使用原来的版本。
+
+参考 [Nordic nRF7002 架构](https://docs.nordicsemi.com/r/bundle/ps_nrf7002/page/chapters/product_overview/doc/prod_overview.html) 和 [Wi-Fi 固件补丁机制](https://docs.nordicsemi.com/r/bundle/ps_nrf7002/page/chapters/functional/doc/sw_patch.html)。
+
+### `main()`、业务线程和系统线程如何调度
+
+这里的 `main()` 由 Zephyr 的主线程调用，进入函数时内核已经能够调度。它先检查外部 Flash 的 `slot1`，启动 180 秒硬件看门狗，再通过 `s2i_services_start()` 初始化蓝牙、加载设置、注册网络事件回调，并启动各业务线程。五个线程创建时使用 `K_NO_WAIT`，创建后即可成为就绪线程。
+
+`main` 默认优先级是 `0`，业务线程用 `7` 或 `8`。Zephyr 优先级数字越小，优先级越高，调度器在就绪线程中选取优先级最高的线程。`main()` 执行到第一次 `k_sleep(K_SECONDS(10))` 时会阻塞，其他线程就能运行。睡眠到期后，`main` 重新就绪，获得 CPU 后从 `k_sleep()` 返回的位置继续。一次开机只从 `main()` 入口进入一次，函数末尾的 `while (true)` 会持续执行。
+
+如果当前是试运行镜像，主线程在启动服务并确认备用槽可用后，最多等待 5 分钟让 Hub 确认当前版本和 Build ID。传输线程收到匹配的 `KEEP_IMAGE` 后设置标志，主线程每秒醒来检查一次。试运行成功就调用 `boot_write_img_confirmed()`，未确认就重启以触发 MCUboot 回滚。正常运行时，主线程约每 10 秒报告存活状态，检查 Wi-Fi worker 最近是否推进，以及上一轮提交给系统工作队列的探测有没有完成，两项满足才喂狗。
+
+| 项目线程 | 优先级 | 栈 | 等待和职责 |
+| --- | ---: | ---: | --- |
+| `s2i_wifi` | 7 | 8 KiB | 等连接信号量或定时超时，负责用保存的凭据连 Wi-Fi、检查连通性、重连和配置射频共存。 |
+| `s2i_upload` | 8 | 8 KiB | 等 `upload_requested` 信号量，负责 HTTPS 诊断上报，也在符合条件时检查云端版本。 |
+| `s2i_transport` | 7 | 4 KiB | 用 `zsock_poll()` 等 socket 事件，单次最多 20 ms，每轮再用 `K_NO_WAIT` 取 `frames`。负责校验帧和序号、转发给 Hub 并接收控制指令。TCP `7402` 为主通道，UDP `7401` 提供兼容。 |
+| `s2i_ble_control` | 7 | 4 KiB | 等 `events` 队列，负责扫描、连接、交换 MTU、发现 GATT 服务、订阅通知和断线恢复。 |
+| `s2i_audio_down` | 7 | 1.5 KiB | 等 `audio_down` 队列，把 Hub 的下行音频通过 GATT Write Without Response 发到音频节点。 |
+
+- **就绪与切换。** 信号量和消息队列让等待中的线程变为就绪，实际切换由调度器决定。以诊断为例，`sysworkq` 到时执行 `upload_tick()`，用 `k_sem_give()` 唤醒 `s2i_upload`，上传线程获得 CPU 后再执行 HTTPS 请求。
+- **系统线程。** 应用核上还有 Zephyr 创建的主线程、idle、系统工作队列和网络、蓝牙等线程。多个 `k_work` 处理函数共用 `sysworkq` 和它的栈。业务线程各有自己的栈。没有其他就绪线程时，内核运行 idle。
+- **BLE 与 Wi-Fi 的交接。** Wi-Fi 关联后启动 DHCP。取到 IPv4 地址后，传输线程开启 TCP 监听，BLE 接收模块可以开始自动扫描。收到 GATT 通知时，回调把帧复制到有上限的 `frames` 队列。传输线程下一轮取出帧，做格式和序号检查，再转发给 Hub 进行跌倒判定。
+- **上传与下载的栈。** `s2i_upload` 启动时就创建。发现云端有新镜像并启动 FOTA 时，SDK 初始化独立的 `downloader` 线程，负责 HTTPS 下载并写入 `slot1`。两条线程分别使用自己的 8 KiB 栈。
+- **查栈空间。** `g2.conf` 可查主线程、系统工作队列和 downloader 等显式配置。项目线程在 C 代码里用 `K_THREAD_STACK_DEFINE()` 定义栈。构建后的 `zephyr/.config` 可查合并后的 Kconfig 值，`zephyr.map` 可查链接进镜像的静态栈对象，开发板上的 Thread Analyzer 可测给定场景下的实际栈使用峰值。
+
+与小狗项目的 FreeRTOS 启动方式对照，FreeRTOS 应用通常在 `main()` 中创建任务，再启动调度器。Zephyr 先启动内核，再由主线程执行 `main()`。这个网关把启动检查和周期性看门狗逻辑放在主线程里，业务线程在主线程阻塞期间照常调度。
+
+源码阅读顺序为网关的 `firmware/gateway/src/main.c`、`services.c`、`ble_receiver.c` 和 `transport.c`。Flash 布局见 `firmware/gateway/app.overlay`，网络核镜像的构建配置见 `firmware/gateway/sysbuild-g2.conf`。
