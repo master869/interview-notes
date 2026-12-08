@@ -168,3 +168,31 @@ flowchart TD
 3. **烧录工具按目标核和 HEX 地址写入。** Hub 做完整烧录时用 `nrfutil device program --core network` 写 `radio.hex`，用 `--core application` 写 `boot.hex` 和 `zephyr.signed.hex`。HEX 文件包含地址记录，烧录器据此把各段字节写到对应位置。 [Hub 完整烧录代码](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/software/hub/s2i_hub/workshop.py#L772)
 
 **旧构建实测。** 本机保留的旧构建中，MCUboot、应用签名镜像和 `hci_ipc` 的 HEX 首个数据地址分别是 `0x00000000`、`0x00020000` 和 `0x01000000`。旧版应用从 `0x00020000` 开始为镜像头预留 `0x200` 字节，应用向量表从 `0x00020200` 开始。当前 overlay 把 `slot0` 起点移到 `0x00010000`，沿用相同镜像头配置重新构建时，向量表会落到 `0x00010200`。MCUboot 启动应用时根据镜像头长度找到向量表，再读取初始栈指针和复位入口。 [Zephyr 的镜像头预留配置](https://github.com/nrfconnect/sdk-zephyr/blob/ncs-v3.4.0/Kconfig.zephyr#L161)
+
+## 6. OTA 镜像的签名与加密
+
+签名保证**发布来源和内容完整性**。MCUboot 用它判断候选镜像是否由团队授权、签名后的内容是否被改动。加密保护**固件正文的机密性**，覆盖 BLE 传输和镜像暂存在外部 Flash `slot1` 的阶段。
+
+| 操作 | 构建电脑 | 网关 MCUboot |
+| --- | --- | --- |
+| ECDSA P-256 签名与验签 | 用团队的签名私钥签发镜像 | 用编入 bootloader 的团队签名公钥验签 |
+| ECIES P-256 封装与解封 | 用网关对应的加密公钥封装本次镜像的 AES 密钥 | 用预先装入的解密私钥取回 AES 密钥 |
+| AES-CTR 加密与解密 | 每份加密镜像随机生成一把 AES 密钥，用它加密固件正文 | 用取回的同一把 AES 密钥逐块解密正文 |
+
+### 签名与验签
+
+1. **首次部署。** 团队预先生成一对签名密钥。私钥留在构建端供后续发布使用，公钥随 MCUboot 烧录到应用核的内部 Flash。
+2. **构建更新。** `imgtool` 对镜像头、明文正文和受保护的元数据计算 SHA-256 摘要，用签名私钥生成 ECDSA 签名，再把摘要和签名写到镜像末尾的 TLV 元数据区。
+3. **启动时验签。** MCUboot 根据候选镜像的内容重新计算摘要，并用内置公钥验证它与镜像所附的签名。把 V2 改成另一份固件后，即使重新计算并替换摘要，原签名也验不过。用另一个私钥签出来的镜像同样无法通过团队公钥的验证。
+
+[项目签名配置](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/sysbuild.conf) · [imgtool 生成签名和 TLV](https://github.com/nrfconnect/sdk-mcuboot/blob/ncs-v3.4.0/scripts/imgtool/image.py#L782)
+
+### 加密与解密
+
+1. **构建时加密。** `imgtool` 先对明文镜像签名，再随机生成 AES 密钥，用 AES-CTR 加密固件正文。ECIES 使用网关加密公钥和构建时生成的临时密钥对来封装这把 AES 密钥。加密镜像的 TLV 携带临时公钥、封装后的 AES 密钥和认证标签。
+2. **BLE 传输。** Hub 有加密版时优先选用 `zephyr.signed.encrypted.bin`。旧版应用通过 MCUmgr 接收分块，把收到的镜像写进外部 Flash 的 `slot1`。镜像头和 TLV 保持可读，固件正文以密文保存。
+3. **重启后解密和安装。** MCUboot 用解密私钥及镜像携带的临时公钥恢复封装所需的共享秘密、校验认证标签并取回 AES 密钥。随后逐块解密正文、计算摘要并验签。通过后才交换槽位。使用 `swap-scratch` 时，V2 从交换区搬入内部 Flash 的 `slot0` 时解密，应用核从主槽启动明文 V2。V2 通过启动检查并获得 Hub 确认后保留。
+
+[项目构建的两套密钥](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/software/hub/s2i_hub/workshop.py#L579-L605) · [Hub 选择加密镜像](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/software/hub/s2i_hub/ota.py#L178-L184) · [MCUboot 加密镜像和交换流程](https://github.com/nrfconnect/sdk-mcuboot/blob/ncs-v3.4.0/docs/encrypted_images.md#upgrade-process)
+
+**面试答法。** 团队用签名私钥给明文固件签名，再用随机 AES 密钥加密正文，用网关的加密公钥封装 AES 密钥。Hub 把包发到外部 Flash 的备用槽。重启时，MCUboot 用解密私钥取回 AES 密钥，解密后用团队的签名公钥验签，验证通过才安装并试运行。拿到网关加密公钥的人可以制作能被解开的包，安装仍要求有效的团队签名。
