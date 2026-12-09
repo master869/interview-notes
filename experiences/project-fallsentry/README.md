@@ -277,4 +277,17 @@ sequenceDiagram
 
 - **连接状态机。** BLE 回调把事件放进队列，由 `s2i_ble_control` 线程推进扫描、连接、MTU 交换、服务发现、读取状态和订阅。断线后清理旧连接，至少等待 2 秒再重新扫描和连接。雷达通知走单独的 `frames` 队列，传输线程校验并转发。 [状态推进](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/ble_receiver.c#L726-L818) · [断线清理](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/ble_receiver.c#L584-L596) · [通知回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/ble_receiver.c#L285-L304)
 - **BLE `0x08` 断连。** 雷达链路短时衰落、手机传固件时出现 HCI `Connection Timeout`。项目把 Peripheral 的首选监督超时从约 420 ms 调到 4 s，并在网关的连接参数回调中把过短的请求调到 4 s 下限。配置值 `400` 的单位是 10 ms。链路能容忍更长的短时失联，真正断线的判定也可能更晚。 [雷达超时配置](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/radar_node/prj.conf#L25-L27) · [网关升级链路参数](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/g2.conf#L105-L111) · [参数回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L452-L478)
-- **Wi-Fi 漏报断线。** 某些断线时驱动没有发断线事件，应用仍认为已经联网，worker 因此跳过重连。修复后每 5 秒检查链路，识别到漏报时统一清除连接状态、停止旧 DHCP 并重新连接。连接成功时取消待执行的重试，避免旧定时器断开刚恢复的正常链路。台架记录为 **12 次人为断链全部恢复，Hub 每次重新连上，恢复约 17 秒**。旧版在同样的漏报场景中无法自动恢复。 [掉线清理和成功回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L518-L555) · [台架结果和修复提交](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/ad456bcd8d1a1cae14688f15e0e097c39bb79491)
+
+#### Wi-Fi 掉线后，网关仍以为自己已联网
+
+**定位。** 台架人为断开 Wi-Fi 后，Hub 停止收数据，网关却迟迟没有重连。旧代码依赖 `NET_EVENT_WIFI_DISCONNECT_RESULT` 清除 `wifi_joined`。如果在密钥交换或重新关联期间只收到连接失败事件，或者没收到断线事件，`wifi_joined` 就会留在 1，重连 worker 每次都会误判为已联网并跳过连接。 [故障记录](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/ad456bcd8d1a1cae14688f15e0e097c39bb79491)
+
+**修复。** 保留断线事件处理，同时每 5 秒检查一次接口状态。以 Zephyr 接口的 `dormant` 标志为线索，确认掉线后进入统一的 `wifi_lost()` 路径。清除 `wifi_joined` 和 `network_ready`，停止旧 DHCP，通知传输模块链路已断，再安排重连。网关重新关联并拿到 IPv4 后，传输模块恢复，Hub 可以重新连上。 [接口状态检查](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L838-L861) · [掉线处理](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L518-L555)
+
+**验证。** 台架人为断链 12 次，修复版 12 次均自动恢复，Hub 约 17 秒重新连上。旧版在同样的漏报场景中无法自动恢复。 [台架结果](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/ad456bcd8d1a1cae14688f15e0e097c39bb79491)
+
+#### Wi-Fi 已自动恢复，旧重试又把连接断开
+
+**定位。** 另一轮台架测试中，底层约 4 秒就自动重新关联了。应用在掉线时安排的 5 秒重试仍待执行，到点又发起一次连接，导致刚恢复的关联断开，并可能再安排一次重试。 [故障记录](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/82c87781bcda23d8c7ba634b760f49f274dc7f55)
+
+**修复。** 关联成功的回调取消待执行的重试 `wifi_work`。如果 worker 已经被调度，它也会先检查 `wifi_joined`，发现已关联就跳过这次连接操作。复测时，链路掉线一次后恢复，随后保持连接。 [成功回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L518-L555) · [重试 worker](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L1070-L1106) · [修复与复测](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/82c87781bcda23d8c7ba634b760f49f274dc7f55)
