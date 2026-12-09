@@ -291,3 +291,61 @@ sequenceDiagram
 **定位。** 另一轮台架测试中，底层约 4 秒就自动重新关联了。应用在掉线时安排的 5 秒重试仍待执行，到点又发起一次连接，导致刚恢复的关联断开，并可能再安排一次重试。 [故障记录](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/82c87781bcda23d8c7ba634b760f49f274dc7f55)
 
 **修复。** 关联成功的回调取消待执行的重试 `wifi_work`。如果 worker 已经被调度，它也会先检查 `wifi_joined`，发现已关联就跳过这次连接操作。复测时，链路掉线一次后恢复，随后保持连接。 [成功回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L518-L555) · [重试 worker](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L1070-L1106) · [修复与复测](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/82c87781bcda23d8c7ba634b760f49f274dc7f55)
+
+## 8. 雷达节点
+
+TI IWRL6432BOOST 在雷达端处理回波，生成点云和带 ID 的目标轨迹，再通过 UART 把 TI 格式的数据发给 XIAO nRF52840 Sense。XIAO 运行 Zephyr，负责配置雷达、解析串口帧、提取目标并编码成 BLE `Targets`。网关检查数据并通过 Wi-Fi/TCP 转发，电脑上的 Hub 根据目标和点云高度判断姿态并运行跌倒问询规则。 [节点入口](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/main.c#L1-L7) · [项目中的处理分工](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/README.md#L47-L56)
+
+### 上电与 TI 雷达配置
+
+XIAO 初始化雷达控制和 BLE 后开始广播。网关订阅 `Targets` 时，`targets_ccc_changed()` 调用 `radar_ctrl_start()`，通知雷达线程开始采集。配置命令以 ASCII 文本保存在 `radar_cfg_lines[]` 中，正常复位后以 `115200 baud` 下发。
+
+1. 先发 `sensorStop 0`，确认雷达 CLI 可用。如果 XIAO 重启且雷达还留在上一次的高速配置，也会探测 `500000 baud`。
+2. 逐条下发 TI 配置，每条等到 `Done` 才继续。默认的 `frameCfg` 每 **100 ms** 启动一帧，`trackingCfg` 允许 **6 条轨迹**。`channelCfg` 和 `chirpTimingCfg` 配置天线与扫频，`cfarCfg` 和 `aoaFovCfg` 配置检测门槛与视场，`guiMonitor` 选择输出的数据。
+3. 发送 `baudRate 500000`，再把 XIAO 的 UARTE 切到同一速率，并发一条命令验证通信。清理残留的 CLI 数据和初始化拼帧器后，发送 `sensorStart 0 0 0 0`。雷达随后输出二进制帧。
+
+`baud` 表示每秒的符号数。普通 8N1 UART 每字节在线上占 **10 位**（1 位起始 + 8 位数据 + 1 位停止），所以 `115200` 和 `500000` 的理论数据吞吐分别为 **11,520 B/s** 和 **50,000 B/s**。以一帧 2000 B 为例，发送时间从约 174 ms 降到 40 ms，给采集和处理留出时间。500 kbaud 在 TI 端可用 `40 MHz ÷ 16 ÷ 5` 得到，XIAO 端也能精确设置。 [TI 命令与波特率](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/radar_cfg.h#L5-L7) · [配置命令表](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/radar_cfg.h#L88-L123) · [同步、切速与启动](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/radar_ctrl.c#L389-L471) · [默认帧周期](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/Kconfig#L91-L98)
+
+### 异步 DMA、8 KiB 环形缓冲与 TLV 解析
+
+| 环节 | 在 XIAO 上怎么做 |
+| --- | --- |
+| UARTE / EasyDMA | `uart_rx_enable()` 启动异步接收，EasyDMA 把收到的字节写进 RAM 中轮换使用的两块 **256 B** 缓冲。驱动通过 `UART_RX_BUF_REQUEST` 请求下一块。 |
+| UART 回调 | `UART_RX_RDY` 提供 `buf`、`offset` 和 `len`。回调用 `ring_buf_put()` 把新收到的字节复制进 **8192 B 环形缓冲 `rx_ring`**，再释放 `rx_sem`。 |
+| 雷达线程 | 醒来后按字节顺序从环形缓冲读数据，交给拼帧器。环形缓冲让 DMA 可以继续轮换，后运行的解析线程仍能读到已经接收的数据。 |
+| 溢出恢复 | 缓冲写不下时记录丢字节的位置，让拼帧器识别数据中断，从后续帧重新同步。 |
+
+`rx_ring` 由 `RING_BUF_DECLARE(rx_ring, 8192)` 定义。DMA 缓冲只是每次接收的一段字节，一段数据可能只有半个帧头，也可能跨过两帧的边界。 [缓冲区定义](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/radar_ctrl.c#L43-L52) · [接收回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/radar_ctrl.c#L123-L169) · [线程取数据](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/radar_ctrl.c#L570-L603)
+
+**先拼出整帧。** TI UART 帧有 **40 B 帧头**，前 **8 B** 是 Magic Word `02 01 04 03 06 05 08 07`，后面包括整帧长度、帧号和 TLV 数量。拼帧器从字节流中找 Magic Word，验证帧头，并按整帧长度等待剩余字节。UART 的起始位帮助硬件定位**一个字节**，Magic Word 帮助软件定位**一帧雷达数据**。 [TI 帧格式](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ti_frame.h#L1-L37) · [拼帧逻辑](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ti_frame.c#L180-L232)
+
+**再读取 TLV。** TI 的每块数据由 **4 B Type + 4 B Length + Length 字节的 Value** 组成，字段按小端读取。举例，Type 为 `308`、Length 为 `224` 时，这一块有 `224 ÷ 112 = 2` 条轨迹。XIAO 从每条 112 B 的 TI 记录取出 ID、`x/y/z` 和 `vx/vy/vz`，将位置和速度转为整数 mm 和 mm/s，再用每条 **13 B** 的格式编码。点云（`301`）和运行统计（`306`）按各自的格式读取。BLE `Targets` 的容量和 ATT 封装见[上一节的例子](#一帧雷达数据怎么到达-hub)。 [TLV 解析与边界检查](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ti_frame.c#L420-L481) · [Targets 编码与通知](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ble_svc.c#L153-L191)
+
+### XIAO 固件线程与 Zephyr 调度
+
+节点代码把 radar 控制和 BLE 发送做成两个独立线程。Zephyr 创建的 `main` 线程运行初始化和后续的监控循环，内核也负责调度系统工作队列、BLE 协议栈相关线程和 idle 线程。
+
+| 线程 | 优先级 | 栈大小 | 职责与等待方式 |
+| --- | ---: | ---: | --- |
+| `main` | 默认 `0` | 2 KiB | 初始化看门狗、雷达控制和 BLE。之后每约 200 ms 醒来检查雷达线程、按条件喂狗并检查 USB 刷机触发，每 5 s 打印统计。 |
+| `radar` | `5` | 4 KiB | 由 `radar_ctrl_init()` 调用 `k_thread_create()` 创建。空闲时等 `wake_sem`，开始测量后等 `rx_sem`，负责雷达启停、配置、串口拼帧和 TLV 解析。 |
+| `ble_sender` | `6` | 3 KiB | 由 `K_THREAD_DEFINE` 定义。阻塞等待 `targets_q`，取出一帧结果后编码并调用 `bt_gatt_notify()`。 |
+
+[主线程](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/main.c#L39-L79) · [栈配置](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/prj.conf#L31-L35) · [雷达线程与启动信号量](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/radar_ctrl.c#L687-L725) · [BLE 发送线程](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ble_svc.c#L199-L227)
+
+```mermaid
+flowchart TD
+    CCC["网关订阅 Targets"] --> W["释放 wake_sem"]
+    W --> R["radar 线程启动雷达"]
+    R --> U["TI 雷达发送 UART 字节"]
+    U --> D["UART 回调写入 rx_ring"]
+    D --> S["释放 rx_sem"]
+    S --> P["radar 线程拼帧并解析"]
+    P --> Q["四帧消息队列 targets_q"]
+    Q --> B["ble_sender 发送 Notify"]
+    Q -->|已满| O["丢弃最旧一帧"]
+```
+
+信号量和消息队列让等待中的线程变为就绪，Zephyr 再按优先级调度。`radar` 与 `ble_sender` 同时就绪时，`5` 的优先级高于 `6`，解析线程也能在 BLE 等发送缓冲时继续读取 UART。广播及重试、每秒状态 Notify、连接后 10 s 未订阅时的检查由 `sysworkq` 执行。其中状态 Notify 需要客户端订阅。 [队列设计](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ble_svc.c#L117-L125) · [状态与广播工作项](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ble_svc.c#L240-L285) · [订阅超时](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ble_svc.c#L289-L331) · [超时配置](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/common/s2i_ble.h#L79)
+
+**端到端验证。** 默认帧周期 100 ms 对应约 10 帧/s。项目台架记录为 Hub 在 60 s 内收到 **602 帧**（约 **10.03 帧/s**），覆盖雷达 UART、BLE、网关和 Wi-Fi 的整条链路。 [台架记录](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/README.md#L644-L654)
