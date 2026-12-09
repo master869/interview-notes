@@ -196,3 +196,85 @@ flowchart TD
 [项目构建的两套密钥](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/software/hub/s2i_hub/workshop.py#L579-L605) · [Hub 选择加密镜像](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/software/hub/s2i_hub/ota.py#L178-L184) · [MCUboot 加密镜像和交换流程](https://github.com/nrfconnect/sdk-mcuboot/blob/ncs-v3.4.0/docs/encrypted_images.md#upgrade-process)
 
 **面试答法。** 团队用签名私钥给明文固件签名，再用随机 AES 密钥加密正文，用网关的加密公钥封装 AES 密钥。Hub 把包发到外部 Flash 的备用槽。重启时，MCUboot 用解密私钥取回 AES 密钥，解密后用团队的签名公钥验签，验证通过才安装并试运行。拿到网关加密公钥的人可以制作能被解开的包，安装仍要求有效的团队签名。
+
+### BLE 上传、换槽与回滚
+
+Hub 通过 BLE 连接网关的 MCUmgr SMP 服务，读取镜像状态，分块上传签名镜像，并根据网关返回的 `off` 继续发送。上传完成后，Hub 用镜像哈希标记 `slot1` 中的镜像供下次启动试运行，然后请求重启。 [Hub 上传、标记和重启](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/software/hub/s2i_hub/ota.py#L415-L440)
+
+| Flash | 分区 | 偏移 | 大小 | 用途 |
+| --- | --- | ---: | ---: | --- |
+| 应用核内部 Flash | `boot_partition` | `0x00000` | 64 KiB | MCUboot |
+| 应用核内部 Flash | `slot0` | `0x10000` | 896 KiB | 当前启动的应用镜像 |
+| 外部 SPI NOR | `slot1` | `0x00000` | 896 KiB | 上传时存新镜像，换槽后存旧镜像 |
+| 外部 SPI NOR | `scratch` | `0xE0000` | 4 KiB | 按扇区交换时的临时区 |
+
+`swap-scratch` 用三步交换每批扇区。先把新版从 `slot1` 暂存到 `scratch`，再把旧版从 `slot0` 搬到 `slot1`，最后把新版搬进 `slot0`。MCUboot 在 Flash 中记录交换进度，复位后可接着处理。试运行的新版启动后检查 Flash 和服务，并等待 Hub 对当前版本和 Build ID 发回 `KEEP_IMAGE`，最长等待 5 分钟。确认通过后，应用调用 `boot_write_img_confirmed()`。检查失败时应用主动重启，卡死无法喂狗时由 180 秒硬件看门狗触发复位。MCUboot 在下一次启动时按未确认的试运行状态把旧镜像换回 `slot0`。 [Flash 分区定义](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/app.overlay#L12-L52) · [MCUboot 交换状态记录](https://github.com/nrfconnect/sdk-mcuboot/blob/ncs-v3.4.0/docs/design.md#swap-status) · [应用确认与回滚入口](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/main.c#L97-L139)
+
+## 7. BLE 广播、GATT 服务与雷达数据帧
+
+### 从广播到连接
+
+雷达 XIAO 的传统可连接广播 `ADV_IND` 载荷格式为 `6 B 广播者地址 + 最多 31 B 广播数据`。广播数据由多个 `Length | Type | Data` 结构组成，`Length` 只数后面的 `Type + Data`。项目的 `ad[]` 包含 Flags（`02 01 06`，占 3 B）和 128-bit Radar Service UUID（字段以 `11 07` 开头，整项占 18 B），共 21 B。`sd[]` 在单独的 Scan Response 里放完整名称 `S2I-Radar`，占 11 B。网关解析广播里的服务 UUID，匹配节点后再用广播者地址发起连接。 [雷达广播数组](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/radar_node/src/ble_svc.c#L256-L263) · [网关扫描回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/ble_receiver.c#L433-L457)
+
+| BLE 链路 | 连接角色 | GATT 角色和用途 |
+| --- | --- | --- |
+| 网关与雷达、灯光、音频节点 | 网关是 Central，节点是 Peripheral | 网关作为 GATT Client 找到服务，订阅通知或写入命令 |
+| 电脑 Hub 与网关 | 电脑是 Central，网关是 Peripheral | 网关作为 GATT Server 提供 MCUmgr SMP 服务，接收固件和管理命令 |
+
+同一个网关可以在不同 BLE 连接上同时承担这两种角色。Central 发起连接，业务数据可以沿连接双向传输。 [网关双角色与 SMP 配置](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/g2.conf#L91-L119)
+
+### 项目的自定义 GATT 服务
+
+三个节点使用同一个 UUID 后缀 `-760d-4b95-a9c4-790ade7bd708`。表中列出服务 UUID 的前 8 位。
+
+| 服务 | UUID 前缀 | 特征和操作 |
+| --- | --- | --- |
+| Radar Service | `68d50001` | `Targets`（Notify）推送目标轨迹，`Status`（Read / Notify）提供节点状态，`Points`（Notify）分片推送点云 |
+| Light Service | `68d51001` | `Command`（Write）接收灯效命令，`ACK`（Notify）回报执行结果 |
+| Audio Service | `68d52001` | `Audio Up`（Notify）上传麦克风和状态，`Audio Down`（Write Without Response）接收音频和控制命令 |
+
+GATT 用服务、特征和描述符组织设备的属性表。以 `Targets` 为例，特征声明记录 UUID、操作属性和值的 Handle，特征值代表目标数据，CCC 描述符保存客户端的订阅配置。网关向 **CCC Handle** 写入 `0x0001` 开启 Notify，XIAO 的 `targets_ccc_changed()` 据此启动雷达。之后每条 Notify 携带 **Targets Value Handle** 和目标帧，网关按该 Handle 把通知交给对应的接收回调。 [共享 UUID 定义](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/common/s2i_ble.h#L19-L38) · [雷达服务与 CCC](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/radar_node/src/ble_svc.c#L60-L105) · [网关订阅参数](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/ble_receiver.c#L484-L501)
+
+### 一帧雷达数据怎么到达 Hub
+
+```mermaid
+sequenceDiagram
+    participant TI as TI 雷达板
+    participant X as 雷达 XIAO
+    participant G as 网关
+    participant H as 电脑 Hub
+    X-->>G: 广播 Radar Service UUID
+    G->>X: 连接、交换 ATT MTU、发现特征
+    G->>X: 读取并订阅 Status
+    G->>X: 写 Targets 的 CCC
+    X->>TI: 启动雷达采集
+    loop 每个目标帧
+        TI->>X: UART 发送雷达数据
+        X->>G: GATT Notify 推送 Targets
+        G->>G: 入队并校验长度、ID 和序号
+        G->>H: Wi-Fi TCP 转发给 Hub
+    end
+```
+
+下面是一条带一个目标的 **ATT Notify**，共 **25 B**。示例中 Value Handle 为 `0x0025`，发送序号为 42，TI 帧号为 100，目标 ID 为 7，坐标为 `(1000, 2000, 1200) mm`，速度为零。字段的多字节整数按小端排列。实际发送时，协议栈在 ATT 消息外加上 L2CAP 和 BLE 链路层的封装。
+
+| ATT 偏移 | 大小 | 示例字节 | 字段和用途 |
+| ---: | ---: | --- | --- |
+| 0 | 1 B | `1B` | ATT 操作码，表示 Notify |
+| 1–2 | 2 B | `25 00` | Targets Value Handle，标识通知对应的特征值 |
+| 3 | 1 B | `01` | Targets 格式版本 |
+| 4 | 1 B | `00` | 数据来源，`0` 表示实时雷达 |
+| 5–6 | 2 B | `2A 00` | XIAO 发送序号，供网关检查顺序和缺帧 |
+| 7–10 | 4 B | `64 00 00 00` | TI 雷达帧号 |
+| 11 | 1 B | `01` | 后面有 1 条记录 |
+| 12 | 1 B | `07` | Track ID |
+| 13–18 | 6 B | `E8 03 D0 07 B0 04` | `x/y/z`，每项 2 B，单位 mm |
+| 19–24 | 6 B | `00 00 00 00 00 00` | `vx/vy/vz`，每项 2 B，单位 mm/s |
+
+**容量。** ATT MTU 是单条 ATT 消息的字节上限。协商到 `247 B` 后，扣掉 Notify 的 `1 B Opcode + 2 B Value Handle`，最多可传 `244 B` 的业务数据。`Targets` 的 9 B 帧头和每条 13 B 记录定长，整帧长度随条目数变化。按字节预算最多可放 18 条，项目格式限定为 12 条。当前雷达配置允许 6 条轨迹，每条可附 1 条用同样格式编码的运动摘要，正好占 12 条记录。最大目标帧 `9 + 12 × 13 = 165 B`，所以网关要求雷达连接的实际 ATT MTU 至少为 `168 B`。DLE 控制的是下层链路 PDU 的数据长度。该方向协商到 `251 B` 时，`247 B ATT + 4 B L2CAP 头` 可以由一个链路层数据 PDU 承载。 [目标帧与最低 MTU](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/common/s2i_ble.h#L93-L121) · [六条轨迹的测试背景](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/radar_node/src/radar_cfg.h#L9-L19) · [ATT MTU 定义](https://github.com/nrfconnect/sdk-zephyr/blob/ncs-v3.4.0/include/zephyr/bluetooth/gatt.h#L1663-L1671)
+
+### 网关状态机与联调故障
+
+- **连接状态机。** BLE 回调把事件放进队列，由 `s2i_ble_control` 线程推进扫描、连接、MTU 交换、服务发现、读取状态和订阅。断线后清理旧连接，至少等待 2 秒再重新扫描和连接。雷达通知走单独的 `frames` 队列，传输线程校验并转发。 [状态推进](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/ble_receiver.c#L726-L818) · [断线清理](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/ble_receiver.c#L584-L596) · [通知回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/ble_receiver.c#L285-L304)
+- **BLE `0x08` 断连。** 雷达链路短时衰落、手机传固件时出现 HCI `Connection Timeout`。项目把 Peripheral 的首选监督超时从约 420 ms 调到 4 s，并在网关的连接参数回调中把过短的请求调到 4 s 下限。配置值 `400` 的单位是 10 ms。链路能容忍更长的短时失联，真正断线的判定也可能更晚。 [雷达超时配置](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/radar_node/prj.conf#L25-L27) · [网关升级链路参数](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/g2.conf#L105-L111) · [参数回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L452-L478)
+- **Wi-Fi 漏报断线。** 某些断线时驱动没有发断线事件，应用仍认为已经联网，worker 因此跳过重连。修复后每 5 秒检查链路，识别到漏报时统一清除连接状态、停止旧 DHCP 并重新连接。连接成功时取消待执行的重试，避免旧定时器断开刚恢复的正常链路。台架记录为 **12 次人为断链全部恢复，Hub 每次重新连上，恢复约 17 秒**。旧版在同样的漏报场景中无法自动恢复。 [掉线清理和成功回调](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/main/firmware/gateway/src/services.c#L518-L555) · [台架结果和修复提交](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/ad456bcd8d1a1cae14688f15e0e097c39bb79491)
