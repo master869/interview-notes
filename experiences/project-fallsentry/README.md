@@ -411,3 +411,44 @@ flowchart TD
 
 - **语音播放欠载。** 经网关播放时，120 ms 起播预缓冲下，一段 6 s 语音在前 3 s 出现 14 次欠载。团队把起播门槛提高到 300 ms，给音频包到达时间的波动留出余量。播放时若 PCM 不够填一块，固件补零，并在流仍活跃时计入欠载。 [联调记录与门槛](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/speaker.c#L53-L61) · [播放欠载处理](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/speaker.c#L258-L275)
 - **长警报播放中误触发看门狗。** 旧代码只在播放线程外层循环更新心跳，长时间警报期间心跳过期，采集线程因此停止喂狗。修复后每次提交一个 I²S 块时也会刷新心跳。 [心跳修复](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/8224d1f7f0fabea9587c00dbf0d66ca9bbe63e93)
+
+## 10. Hub 本地 AI 语音助手
+
+Audio Node 负责采集和播放，Windows PC 上的 **Python Hub** 负责语音识别、意图处理与回复合成。最终演示通过 USB CDC ACM 双向传输 PCM，也保留经 BLE 网关转发的链路。识别、语言模型和语音合成都在 Hub 本机运行。项目网站把助手的流程分为 Listen、Understand、Answer。 [网站语音助手](https://ese5180.github.io/f26-t03-smart-space-intelligence/hub.html#voice-title) · [现场演示](https://ese5180.github.io/f26-t03-smart-space-intelligence/demo.html)
+
+### 从麦克风到扬声器
+
+```mermaid
+flowchart TD
+    N["Audio Node 上传 PCM"] --> W["Python 语音子进程"]
+    W --> V["唤醒词与语音断句"]
+    V --> A["ASR 生成文字"]
+    A --> R{"Hub 规则能否处理？"}
+    R -->|能| S["按规则处理"]
+    R -->|需进一步理解| L["本地 Qwen3.5 理解或回复"]
+    S --> C["Hub 执行动作并组织回复"]
+    L --> C
+    C --> T["TTS 生成 PCM 或读取缓存"]
+    T --> P["Audio Node 播放"]
+```
+
+| 阶段 | 项目实现 |
+| --- | --- |
+| **接收 PCM** | `VoiceService` 在演示配置下选择 `NodeLink`。它读取 USB 串口、解析帧并把麦克风 PCM 交给 Hub。无线模式用 `GatewayLink` 接入网关，并把收到的 ADPCM 解码成 PCM |
+| **唤醒、断句、回声处理** | Hub 把音频交给 Python 语音子进程 `worker.py`。用 sherpa-onnx 的 **Zipformer 中英唤醒词模型**识别“你好小i”或“Hi S2I”，用 **Silero VAD** 判断语音边界。扬声器播音时，Hub 将即将播放的 PCM 作为参考送给 **WebRTC AEC3**，减弱麦克风录到的自身声音，并继续监听唤醒或打断 |
+| **语音转文字（ASR）** | Worker 将 16 kHz、有符号 16 位小端 PCM 转为归一化的浮点波形，识别后把文字和语言等信息发回 Hub。最终演示记录使用 **Qwen3-ASR-0.6B int8** 在 CPU 上识别。代码也支持 GPU 版和 **SenseVoice Small** 备选 |
+| **理解与决策** | Hub 先看规则能否处理，例如明确的求助、平安回应或常见控制指令。未覆盖的请求在启用模型时，可交给本地 **Qwen3.5-4B** 做意图判断、使用房间信息和对话历史组织回复 |
+| **文字转语音（TTS）** | 常用问询和回复提前合成并缓存，动态回复可用 **Qwen3-TTS** 生成。最终演示记录的自然语音模型是 **1.7B CustomVoice**，代码提供 **Kokoro-82M** CPU 路径。合成音频转成 16 kHz、16 位单声道 PCM，分块发回 Audio Node 播放。USB 传 PCM，无线路径下发前由 Hub 编码成 ADPCM |
+
+语音子进程由 `WorkerClient` 启动，使用本机回环连接收发 PCM、识别结果和合成片段。网页是 Hub 的配置与展示界面，模型加载和推理由 PC 上的后端进程负责。 [USB 与网关链路选择](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/service.py#L295-L321) · [语音子进程](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/worker_client.py#L327-L375) · [麦克风与回声参考](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/service.py#L541-L559) · [ASR 模型选择与转写](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/worker.py#L448-L491) · [识别结果回传](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/worker.py#L669-L688) · [回复合成与分块回放](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/service.py#L743-L790) · [无线下行编码](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/gateway_link.py#L199-L213)
+
+### 为什么可以讲成本地语音 Agent
+
+Hub 可以结合当前房间状态和近期对话理解后续要求。语言模型通过本机兼容 OpenAI 的 `/v1/chat/completions` 接口接收转写文本及上下文，按 JSON Schema 返回 `intent`、设备参数和要播报的 `say`。Hub 再校验颜色、亮度等字段，通过已定义的逻辑执行动作。比如识别到改灯请求，`VoiceService.lights()` 更新灯光场景，随后播报结果。遇到跌倒问询，固定规则优先判断明确求助和“我没事”。模糊情况可以让模型辅助理解，结束问询仍依据 Hub 的规则与状态。 [模型请求与结果校验](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/brain.py#L158-L219) · [房间状态与对话历史](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/service.py#L838-L876) · [灯光动作](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/service.py#L975-L1004) · [跌倒问询判定](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/assistant.py#L1873-L1910)
+
+### 本地部署与资源管理
+
+- **推理后端。** Windows 安装包自带 Python、语音模型、**Qwen3.5-4B（Q4_K_M GGUF）**与 llama.cpp 的 `llama-server`。Hub 按需启动模型服务，监听在 `127.0.0.1`。开发配置也支持连接本机 LM Studio。项目网站的完整安装包内已包含模型，安装后可以在本机完成语音推理。 [Windows 安装包说明](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/README.md#L13-L17) · [本机服务启动代码](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/llamaserver.py#L277-L296) · [后端选择](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/service.py#L501-L510)
+- **延迟和资源。** 常用短句优先用缓存，动态语音按生成进度交给播放链路。性能模式让模型保持加载，节能模式按需唤起、空闲后释放显存。网站记录了 RTX 5080 Laptop GPU 上五轮演示，播报期间观察到的**整卡显存峰值为 5,129 MiB**，约一分钟空闲后降到约 **754 MiB**。这是演示机器整卡的观测值。 [缓存与分块回复](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/service.py#L743-L790) · [模型加载策略](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/software/hub/s2i_hub/voice/service.py#L327-L347) · [网站显存实测](https://ese5180.github.io/f26-t03-smart-space-intelligence/hub.html#voice-title)
+
+面试时可把贡献接起来讲：“我负责 Audio Node 的麦克风采集、音频传输和 I²S 回放验证。团队在电脑 Hub 上接入本地语音模型，把我这边送上来的 PCM 转写成文字，先用规则处理求助等关键事件，再让本地千问理解其他请求。Hub 能把识别出的灯光意图变成真正的设备动作，也能把回复合成 PCM 发回扬声器。”
