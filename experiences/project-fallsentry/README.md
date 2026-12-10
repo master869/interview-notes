@@ -349,3 +349,65 @@ flowchart TD
 信号量和消息队列让等待中的线程变为就绪，Zephyr 再按优先级调度。`radar` 与 `ble_sender` 同时就绪时，`5` 的优先级高于 `6`，解析线程也能在 BLE 等发送缓冲时继续读取 UART。广播及重试、每秒状态 Notify、连接后 10 s 未订阅时的检查由 `sysworkq` 执行。其中状态 Notify 需要客户端订阅。 [队列设计](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ble_svc.c#L117-L125) · [状态与广播工作项](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ble_svc.c#L240-L285) · [订阅超时](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/radar_node/src/ble_svc.c#L289-L331) · [超时配置](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/common/s2i_ble.h#L79)
 
 **端到端验证。** 默认帧周期 100 ms 对应约 10 帧/s。项目台架记录为 Hub 在 60 s 内收到 **602 帧**（约 **10.03 帧/s**），覆盖雷达 UART、BLE、网关和 Wi-Fi 的整条链路。 [台架记录](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/README.md#L644-L654)
+
+## 9. 音频节点（Audio Node）
+
+团队版 `firmware/audio_node` 运行在 **XIAO nRF52840 Sense** 上。板载 PDM 麦克风采集声音，XIAO 通过 I²S 把语音或本地生成的提示音送到 MAX98357A，再由功放驱动扬声器。电脑 Hub 负责回声消除、判断一句话何时结束、识别语音和生成回复。团队版沿用了个人 `xiao_audio_node` 原型的 PDM 采集、USB 配置和 I²S 播放基础，随后接入 Hub 的双向语音和 BLE 网关链路。 [原型集成记录](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/e4ed5cb) · [I²S 接线](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/app.overlay#L1-L14) · [Hub 处理分工](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/README.md#L990-L1005)
+
+### 最终演示链路与两套协议
+
+**最终演示的音频上下行都走 USB CDC ACM 虚拟串口直连 Hub**，演示设置为 `port: usb`。BLE 双向音频也实现并完成了联调，路径为 **XIAO ↔ BLE ↔ 网关 ↔ Wi-Fi ↔ Hub**。无线音频实测偶有断续，演示因此选用 USB。雷达节点仍通过 BLE 向网关发送数据，再由网关经 Wi-Fi 转给 Hub。 [最终演示记录](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/README.md#L978-L994)
+
+| 链路 | 麦克风上行 | 语音和控制下行 |
+| --- | --- | --- |
+| USB CDC ACM | `S2I Audio Link` 在 Hub 打开端口并置 DTR 后按 **100 ms** 发原始 PCM。`S2I Audio Log` 是单独的日志口 | 同一个音频口接收 PCM、结束、停止、音量和本地提示音等命令 |
+| BLE GATT | 网关订阅 `Audio Up` 的 CCC 后，节点用 Notify 发 **20 ms** ADPCM 帧及状态 | 网关向 `Audio Down` 写入 ADPCM 或控制命令，使用 Write Without Response |
+
+**USB 帧格式。** 上行麦克风帧由 `A5 5A` 同步字、2 B 序号、2 B 样本数、2 B 标志、PCM 和 2 B CRC 构成。下行帧以 `5A A5` 开头，后跟 2 B 序号、2 B 载荷长度、2 B 命令类型、载荷和 2 B CRC。字段按小端编码，CRC-16/CCITT-FALSE 覆盖同步字之后、CRC 之前的字段。 [USB 双串口](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/usb_device.c#L4-L11) · [USB 帧定义](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/audio_link.h#L5-L14) · [GATT 服务定义](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/ble_audio.c#L145-L165)
+
+### 连续录音与边采边传
+
+`main()` 调用 `capture(mic)`，先通过 Zephyr DMIC API 配置 **16 kHz、16 bit、单声道**，再用 `dmic_trigger(..., DMIC_TRIGGER_START)` 启动。正常录音时，`capture()` 留在自己的循环里，每次 `dmic_read()` 返回一块 **100 ms PCM**，即 **1600 个采样、3200 B**。驱动在 8 块固定大小的内存池中交付 PCM，处理完就用 `k_mem_slab_free()` 归还。
+
+| 代码 | 等待的含义 |
+| --- | --- |
+| `dmic_read(..., READ_TIMEOUT_MS)` | 最长等 1000 ms 获取下一块。数据一准备好就返回，线程等待期间 PDM 外设继续采样，CPU 可以调度其他线程 |
+| `capture(mic)` 返回后的 `k_msleep(1000)` | 采集配置、启动或读取出错后，等待 1 s 再重试。故障期间正常采集会中断 |
+
+连续 3 秒的声音相当于 **30 个 100 ms 块**的数据量。节点分块上传，Hub 根据陆续收到的音频判断一句话何时结束。 [采样参数与内存池](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/main.c#L29-L38) · [采集启动、读取与重试](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/main.c#L69-L169) · [Hub 断句](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/README.md#L996-L1003)
+
+**BLE 编码与门控。** 每个 100 ms 采集块切成 **5 个 20 ms 帧**。每帧 320 个样本，原始 PCM 为 640 B，IMA ADPCM 每样本 4 位，压缩后为 **160 B + 7 B 帧头 = 167 B**。每帧带初始预测值和步长索引，后续帧可以独立解码。默认用 **300–3400 Hz** 频段能量与动态噪声底比较，高出约 **8 dB** 时开始上传，维持门槛为 **4 dB**。开口时带上之前缓存的约 **0.5 s**，变安静后再继续约 **0.8 s**。扬声器响时带播放标记继续传音频，便于 Hub 做回声消除和识别打断。 [BLE 帧格式](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/common/s2i_ble.h#L44-L70) · [门控参数与实现](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/ble_audio.c#L29-L49) · [上行编码](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/ble_audio.c#L249-L343)
+
+### Zephyr 线程和缓冲区怎么协作
+
+| 应用线程 | 优先级 | 栈 | 工作与等待方式 |
+| --- | ---: | ---: | --- |
+| `main` | 默认 `0` | 2 KiB | 初始化并运行麦克风采集，等待 `dmic_read()` 交付 PCM。处理采集块并按周期上报状态，根据播放线程的心跳决定是否喂狗 |
+| `speaker` | `4` | 2 KiB | 等 `wake` 信号量或 50 ms 超时。够预缓冲门槛时开始流式播放，也能本地合成提示音和警报。每次向 I²S 提交一块数据 |
+| `audio_up` | `7` | 1.5 KiB | 用 `k_msgq_get(..., K_FOREVER)` 等 `up_q`。取出麦克风帧或状态帧，再调用 `bt_gatt_notify()` |
+
+`speaker` 和 `audio_up` 由应用通过 `k_thread_create()` 创建。`main` 等待采样时，Zephyr 可以调度其他就绪线程。BLE 下行和 USB CDC ACM 收发由协议栈或驱动回调处理。播放状态变化时，`status_work` 交由 `sysworkq` 上报。 [线程栈配置](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/prj.conf#L46-L53) · [播放线程创建](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/speaker.c#L509-L541) · [BLE 发送线程](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/ble_audio.c#L486-L499) · [状态工作项](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/audio_link.c#L150-L161)
+
+```mermaid
+flowchart TD
+    M["main 采集 PCM"] --> U["USB 发送环形缓冲"]
+    M --> Q["ADPCM 帧写入 up_q"]
+    Q --> B["audio_up 发送 Notify"]
+    U --> H["电脑 Hub"]
+    B --> G["网关中继"]
+    G --> H
+    H -->|USB PCM| D["USB 接收回调"]
+    H -->|经网关下发 ADPCM| R["BLE 接收回调解码"]
+    D --> S["写入 stream_ring，释放 wake"]
+    R --> S
+    S --> P["speaker 经 I²S 播放"]
+```
+
+- **`up_q` 是 BLE 上行消息队列。** 最多排 **40 条**，存已经打包的音频和状态。采集线程用 `k_msgq_put(..., K_NO_WAIT)` 入队，有帧时等待中的 `audio_up` 变为就绪。队列满时普通音频帧可以丢弃并计数，状态帧会尝试腾出一个位置，以免 Hub 把节点误判为离线。USB 采用独立的 **16 KiB `tx_ring`**，由 CDC ACM 发送回调取出。 [上行入队](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/ble_audio.c#L283-L297) · [状态帧入队](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/ble_audio.c#L351-L371) · [USB 发送缓冲](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/audio_link.c#L29-L75)
+- **`stream_ring` 是 32 KiB 播放环形缓冲。** USB 下行回调组帧并校验 CRC，BLE 下行回调把 ADPCM 解成 PCM。两边都调用 `speaker_stream()` 把 PCM 放进同一缓冲，解锁后再 `k_sem_give(&wake)`。一般积攒 **300 ms** 后开始播，提前收到流结束时也能播不足 300 ms 的短语音。 [USB 下行](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/audio_link.c#L178-L238) · [BLE 下行](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/ble_audio.c#L90-L138) · [播放门槛与写入](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/speaker.c#L390-L452)
+- **`lock` 保护 PCM、环形缓冲的位置和共享播放状态，`wake` 通知线程有数据或命令。** 例如，播放线程正在取 PCM 时，USB 或 BLE 回调可能收到 `STOP` 并清空缓冲。读到一半插入重置会使本次读取的索引失效。用同一把自旋锁让读取、写入和重置各自完整执行。重采样、等待和 I²S 写入在锁外。 [锁内读取](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/speaker.c#L244-L279) · [停止并清空缓冲](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/speaker.c#L470-L479)
+
+### 联调中遇到的两个问题
+
+- **语音播放欠载。** 经网关播放时，120 ms 起播预缓冲下，一段 6 s 语音在前 3 s 出现 14 次欠载。团队把起播门槛提高到 300 ms，给音频包到达时间的波动留出余量。播放时若 PCM 不够填一块，固件补零，并在流仍活跃时计入欠载。 [联调记录与门槛](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/speaker.c#L53-L61) · [播放欠载处理](https://github.com/ese5180/f26-t03-smart-space-intelligence/blob/4fe4069e02b9b76b587ba534e6d3541fa2f3950b/firmware/audio_node/src/speaker.c#L258-L275)
+- **长警报播放中误触发看门狗。** 旧代码只在播放线程外层循环更新心跳，长时间警报期间心跳过期，采集线程因此停止喂狗。修复后每次提交一个 I²S 块时也会刷新心跳。 [心跳修复](https://github.com/ese5180/f26-t03-smart-space-intelligence/commit/8224d1f7f0fabea9587c00dbf0d66ca9bbe63e93)
